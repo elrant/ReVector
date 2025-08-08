@@ -94,7 +94,16 @@ int recv_fd(int sockfd) {
  */
 int read_int(int fd) {
     int val;
-    if (read(fd, &val, sizeof(val)) != sizeof(val)) return -1;
+    ssize_t read_bytes = 0;
+    while (read_bytes < static_cast<ssize_t>(sizeof(val))) {
+        ssize_t ret = TEMP_FAILURE_RETRY(
+            read(fd, reinterpret_cast<char *>(&val) + read_bytes, sizeof(val) - read_bytes));
+        if (ret <= 0) {
+            if (ret < 0) PLOGE("read failed");
+            return -1;
+        }
+        read_bytes += ret;
+    }
     return val;
 }
 
@@ -103,13 +112,27 @@ int read_int(int fd) {
  */
 void write_int(int fd, int val) {
     if (fd < 0) return;
-    (void)write(fd, &val, sizeof(val));
+    ssize_t written_bytes = 0;
+    while (written_bytes < static_cast<ssize_t>(sizeof(val))) {
+        ssize_t ret = TEMP_FAILURE_RETRY(
+            write(fd, reinterpret_cast<char *>(&val) + written_bytes, sizeof(val) - written_bytes));
+        if (ret < 0) {
+            PLOGE("write failed");
+            return;
+        }
+        written_bytes += ret;
+    }
+}
+
+void write_string(int fd, const char *str, size_t len) {
+    write_int(fd, static_cast<int>(len));
+    if (len > 0) (void)TEMP_FAILURE_RETRY(write(fd, str, len));
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-    LOGD("dex2oat wrapper ppid=%d", getppid());
+    LOGD("dex2oat wrapper ppid=%d, uid=%d", getppid(), getuid());
 
     // Prepare Unix domain socket address (Abstract Namespace)
     struct sockaddr_un sock = {};
@@ -120,30 +143,92 @@ int main(int argc, char **argv) {
     // Abstract socket length: family + leading \0 + string length
     socklen_t len = sizeof(sock.sun_family) + strlen(kSockName) + 1;
 
+    const char *linker_path =
+        LP_SELECT("/apex/com.android.runtime/bin/linker", "/apex/com.android.runtime/bin/linker64");
+
     // 1. Get original dex2oat binary FD
     int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock_fd < 0) {
+        PLOGE("failed to create socket");
+        return 1;
+    }
     if (connect(sock_fd, reinterpret_cast<struct sockaddr *>(&sock), len)) {
         PLOGE("failed to connect to %s", sock.sun_path + 1);
+        close(sock_fd);
         return 1;
     }
 
     bool is_debug = (argv[0] != nullptr && std::strstr(argv[0], "dex2oatd") != nullptr);
+    write_int(sock_fd, 1); /* INFO: fd retrieval op */
     write_int(sock_fd, get_id_vec(LP_SELECT(false, true), is_debug));
 
     int stock_fd = recv_fd(sock_fd);
-    read_int(sock_fd);  // Sync
     close(sock_fd);
+    if (stock_fd == -1) {
+        PLOGE("failed to read stock dex2oat");
+        return 1;
+    }
+
+    char stock_fd_path[64];
+    std::snprintf(stock_fd_path, sizeof(stock_fd_path), "/proc/self/fd/%d", stock_fd);
+    LOGI("stock dex2oat fd: %d (%s)", stock_fd, stock_fd_path);
+
+    for (int i = 0; i < argc; i++) {
+        if (std::strncmp(argv[i], "--classpath-dir=", strlen("--classpath-dir=")) != 0) continue;
+
+        const char *app_dir = argv[i] + strlen("--classpath-dir=/data/app/~~XXXXXXXXXXXXXXXXXXXXXX==/");
+        const char *dash = std::strchr(app_dir, '-');
+        if (!dash) break;
+        size_t app_name_len = static_cast<size_t>(dash - app_dir);
+
+        LOGD("Found package id: %.*s", static_cast<int>(app_name_len), app_dir);
+
+        sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (connect(sock_fd, reinterpret_cast<struct sockaddr *>(&sock), len)) {
+            PLOGE("failed to connect to %s", sock.sun_path + 1);
+            close(stock_fd);
+            return 1;
+        }
+
+        write_int(sock_fd, 2); /* INFO: denylist check op */
+        write_string(sock_fd, app_dir, app_name_len);
+
+        int is_in_denylist = read_int(sock_fd);
+        close(sock_fd);
+
+        if (is_in_denylist) {
+            LOGD("App %.*s is in denylist, exiting", static_cast<int>(app_name_len), app_dir);
+
+            std::vector<const char *> clean_argv;
+            clean_argv.push_back(linker_path);
+            clean_argv.push_back(stock_fd_path);
+            for (int j = 1; j < argc; ++j) {
+                clean_argv.push_back(argv[j]);
+            }
+            clean_argv.push_back(nullptr);
+
+            unsetenv("LD_LIBRARY_PATH");
+            execve(linker_path, const_cast<char *const *>(clean_argv.data()), environ);
+            PLOGE("execve failed");
+            close(stock_fd);
+            return 2;
+        }
+
+        LOGD("App %.*s is not in denylist, continuing", static_cast<int>(app_name_len), app_dir);
+        break;
+    }
 
     // 2. Get liboat_hook.so FD
     sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (connect(sock_fd, reinterpret_cast<struct sockaddr *>(&sock), len)) {
         PLOGE("failed to connect to %s", sock.sun_path + 1);
+        close(stock_fd);
         return 1;
     }
 
+    write_int(sock_fd, 1); /* INFO: liboat_hook fd retrieval op */
     write_int(sock_fd, LP_SELECT(4, 5));
     int hooker_fd = recv_fd(sock_fd);
-    read_int(sock_fd);  // Sync
     close(sock_fd);
 
     if (hooker_fd == -1) {
@@ -176,12 +261,6 @@ int main(int argc, char **argv) {
     // Prepare arguments for execve
     // Logic: [linker] [/proc/self/fd/stock_fd] [original_args...] [--inline-max-code-units=0]
     std::vector<const char *> exec_argv;
-
-    const char *linker_path =
-        LP_SELECT("/apex/com.android.runtime/bin/linker", "/apex/com.android.runtime/bin/linker64");
-
-    char stock_fd_path[64];
-    std::snprintf(stock_fd_path, sizeof(stock_fd_path), "/proc/self/fd/%d", stock_fd);
 
     exec_argv.push_back(linker_path);
     exec_argv.push_back(stock_fd_path);

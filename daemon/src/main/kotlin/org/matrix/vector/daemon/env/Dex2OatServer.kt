@@ -11,6 +11,11 @@ import android.util.Log
 import java.io.File
 import java.io.FileDescriptor
 import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Paths
 import kotlinx.coroutines.launch
@@ -50,6 +55,8 @@ object Dex2OatServer {
   private external fun setSockCreateContext(context: String?): Boolean
 
   private external fun getSockPath(): String
+
+  private external fun isInDenylist(processName: String): Boolean
 
   /** The nodes whose writes mean the SELinux state this daemon depends on may have moved. */
   private val SELINUX_NODES = listOf("/sys/fs/selinux/enforce", "/sys/fs/selinux/policy")
@@ -226,6 +233,22 @@ object Dex2OatServer {
     VectorDaemon.scope.launch { runSocketLoop() }
   }
 
+  private fun readInt(input: InputStream): Int {
+    val intBytes = ByteArray(4)
+    val bytesRead = input.read(intBytes)
+    if (bytesRead != 4) {
+      Log.w(TAG, "Failed to read a full 4-byte integer. Read $bytesRead bytes.")
+      return -1
+    }
+    return ByteBuffer.wrap(intBytes).order(ByteOrder.LITTLE_ENDIAN).int
+  }
+
+  private fun writeInt(output: OutputStream, value: Int) {
+    val buffer = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+    buffer.putInt(value)
+    output.write(buffer.array())
+  }
+
   private fun runSocketLoop() {
     Log.i(TAG, "Dex2oat wrapper daemon start")
     val sockPath = getSockPath()
@@ -258,10 +281,59 @@ object Dex2OatServer {
               server.accept().use { client ->
                 val input = client.inputStream
                 val output = client.outputStream
-                val id = input.read()
-                if (id in fdArray.indices && fdArray[id] != null) {
-                  client.setFileDescriptorsForSend(arrayOf(fdArray[id]!!))
-                  output.write(1)
+                val op = readInt(input)
+                if (op < 0) {
+                  Log.w(TAG, "Dex2oat wrapper daemon received incomplete or invalid operation code.")
+                  return@use
+                }
+
+                when (op) {
+                  1 -> {
+                    val id = readInt(input)
+                    if (id !in fdArray.indices || fdArray[id] == null) {
+                      Log.w(TAG, "Dex2oat wrapper daemon accept client with invalid id: $id")
+                      return@use
+                    }
+                    client.setFileDescriptorsForSend(arrayOf(fdArray[id]!!))
+                    writeInt(output, 1)
+                    Log.d(TAG, "Sent fd of ${dex2oatArray[id]}")
+                  }
+                  2 -> {
+                    val processNameLen = readInt(input)
+                    if (processNameLen < 0 || processNameLen > 1024) {
+                      Log.w(TAG, "Dex2oat wrapper daemon received invalid process name length: $processNameLen")
+                      return@use
+                    }
+                    Log.d(TAG, "Received process name length: $processNameLen")
+
+                    val processNameBytes = ByteArray(processNameLen)
+                    val bytesRead = input.read(processNameBytes)
+                    if (bytesRead != processNameLen) {
+                      Log.w(
+                          TAG,
+                          "Dex2oat wrapper daemon received incomplete process name. Expected: $processNameLen, Read: $bytesRead")
+                      return@use
+                    }
+
+                    val processName = String(processNameBytes)
+                    if (processName.isEmpty() && processNameLen > 0) {
+                      Log.w(
+                          TAG,
+                          "Dex2oat wrapper daemon received empty process name despite reported length: $processNameLen")
+                      return@use
+                    }
+
+                    Log.d(TAG, "Received process name: $processName")
+
+                    val isDenied = isInDenylist(processName)
+                    writeInt(output, if (isDenied) 1 else 0)
+                    Log.d(
+                        TAG,
+                        "Process $processName is ${if (isDenied) "denied" else "allowed"} for injected dex2oat")
+                  }
+                  else -> {
+                    Log.w(TAG, "Dex2oat wrapper daemon received unknown operation: $op")
+                  }
                 }
               }
             }
