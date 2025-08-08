@@ -176,10 +176,24 @@ int main(int argc, char **argv) {
     for (int i = 0; i < argc; i++) {
         if (std::strncmp(argv[i], "--classpath-dir=", strlen("--classpath-dir=")) != 0) continue;
 
-        const char *app_dir = argv[i] + strlen("--classpath-dir=/data/app/~~XXXXXXXXXXXXXXXXXXXXXX==/");
-        const char *dash = std::strchr(app_dir, '-');
-        if (!dash) break;
-        size_t app_name_len = static_cast<size_t>(dash - app_dir);
+        const char *app_dir = nullptr;
+        size_t app_name_len = 0;
+
+        if (std::strncmp(argv[i] + strlen("--classpath-dir="), "/data/app/", strlen("/data/app/")) == 0) {
+            app_dir = argv[i] + strlen("--classpath-dir=/data/app/~~XXXXXXXXXXXXXXXXXXXXXX==/");
+            const char *dash = std::strchr(app_dir, '-');
+            if (!dash) break;
+            app_name_len = static_cast<size_t>(dash - app_dir);
+        } else if (std::strncmp(argv[i] + strlen("--classpath-dir="), "/apex/", strlen("/apex/")) == 0) {
+            app_dir = argv[i] + strlen("--classpath-dir=/apex/");
+            const char *slash = std::strchr(app_dir, '/');
+            if (!slash) break;
+            app_name_len = static_cast<size_t>(slash - app_dir);
+        } else {
+            LOGE("Unknown classpath dir: %s", argv[i]);
+            close(stock_fd);
+            return 1;
+        }
 
         LOGD("Found package id: %.*s", static_cast<int>(app_name_len), app_dir);
 
