@@ -8,6 +8,8 @@
 #include <sys/system_properties.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
 #include <zygisk.hpp>
 
 #include "ipc_bridge.h"
@@ -133,6 +135,7 @@ private:
     // State managed within the class instance for each forked process.
     bool should_inject_ = false;
     bool is_manager_app_ = false;
+    bool should_ignore_ = false;
 };
 
 // =========================================================================================
@@ -234,6 +237,37 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
     // Reset state for this new process fork.
     should_inject_ = false;
     is_manager_app_ = false;
+    should_ignore_ = false;
+
+    int cfd = api_->connectCompanion();
+    if (cfd < 0) {
+        LOGE("Failed to connect to companion: {}", strerror(errno));
+        return;
+    }
+
+    uint8_t injection_hardening_disabled = 0;
+    if (read(cfd, &injection_hardening_disabled, sizeof(injection_hardening_disabled)) < 0) {
+        LOGE("Failed to read from companion socket: {}", strerror(errno));
+    }
+    close(cfd);
+
+    if (!injection_hardening_disabled) {
+        uint32_t flags = api_->getFlags();
+        if ((flags & zygisk::PROCESS_ON_DENYLIST) != 0) {
+            const char *name = env_->GetStringUTFChars(args->nice_name, nullptr);
+            if (name && strcmp(name, kHostPackageName) == 0) {
+                LOGD("Process is {}, bypassing denylist check", kHostPackageName);
+                env_->ReleaseStringUTFChars(args->nice_name, name);
+            } else {
+                LOGE("Process {} is on denylist, cannot specialize", name ? name : "(null)");
+                if (name) env_->ReleaseStringUTFChars(args->nice_name, name);
+                should_ignore_ = true;
+                return;
+            }
+        }
+    } else {
+        LOGD("Injection hardening is disabled");
+    }
 
     // --- Manager App Special Handling ---
     // We identify our manager app by a special UID and
@@ -313,6 +347,12 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
 }
 
 void VectorModule::postAppSpecialize(const zygisk::AppSpecializeArgs *args) {
+    if (should_ignore_) {
+        LOGD("Ignoring postAppSpecialize due to injection hardening being enabled");
+        SetAllowUnload(true);
+        return;
+    }
+
     if (!should_inject_) {
         SetAllowUnload(true);  // Not a target, allow module to be unloaded.
         return;
@@ -492,7 +532,24 @@ void VectorModule::SetAllowUnload(bool unload) {
 
 }  // namespace vector::native::module
 
+void vector_companion(int lib_fd) {
+    /* INFO: The only current task we do in companion now is to check if
+               /data/adb/disable_injection_hardening file exists. */
+    uint8_t file_exists = 0;
+    if (access("/data/adb/disable_injection_hardening", F_OK) == 0) {
+        LOGD("Found /data/adb/disable_injection_hardening, disabling injection hardening");
+        file_exists = 1;
+    }
+
+    if (write(lib_fd, &file_exists, sizeof(file_exists)) < 0) {
+        LOGE("Failed to write to companion socket: {}", strerror(errno));
+    }
+
+    close(lib_fd);
+}
+
 // =========================================================================================
 // Zygisk Module Registration
 // =========================================================================================
 REGISTER_ZYGISK_MODULE(vector::native::module::VectorModule);
+REGISTER_ZYGISK_COMPANION(vector_companion);
