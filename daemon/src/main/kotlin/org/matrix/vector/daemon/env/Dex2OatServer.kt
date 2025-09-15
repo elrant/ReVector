@@ -56,8 +56,6 @@ object Dex2OatServer {
 
   private external fun getSockPath(): String
 
-  private external fun isInDenylist(processName: String): Boolean
-
   /** The nodes whose writes mean the SELinux state this daemon depends on may have moved. */
   private val SELINUX_NODES = listOf("/sys/fs/selinux/enforce", "/sys/fs/selinux/policy")
 
@@ -325,7 +323,7 @@ object Dex2OatServer {
 
                     Log.d(TAG, "Received process name: $processName")
 
-                    val isDenied = isInDenylist(processName)
+                    val isDenied = DenylistManager.isInDenylist(processName)
                     writeInt(output, if (isDenied) 1 else 0)
                     Log.d(
                         TAG,
