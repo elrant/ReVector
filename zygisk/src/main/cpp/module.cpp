@@ -255,12 +255,21 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
         uint32_t flags = api_->getFlags();
         if ((flags & zygisk::PROCESS_ON_DENYLIST) != 0) {
             const char *name = env_->GetStringUTFChars(args->nice_name, nullptr);
-            if (name && strcmp(name, kHostPackageName) == 0) {
-                LOGD("Process is {}, bypassing denylist check", kHostPackageName);
+            if (!name) {
+                LOGE("Failed to get process name");
+                should_ignore_ = true;
+                return;
+            }
+
+            bool isShell = strcmp(name, kHostPackageName) == 0;
+            bool isManager = strcmp(name, kManagerPackageName) == 0;
+            if (isShell || isManager) {
+                LOGD("Process is {} or {}, bypassing denylist check", kHostPackageName,
+                     kManagerPackageName);
                 env_->ReleaseStringUTFChars(args->nice_name, name);
             } else {
-                LOGE("Process {} is on denylist, cannot specialize", name ? name : "(null)");
-                if (name) env_->ReleaseStringUTFChars(args->nice_name, name);
+                LOGE("Process {} is on denylist, cannot specialize", name);
+                env_->ReleaseStringUTFChars(args->nice_name, name);
                 should_ignore_ = true;
                 return;
             }
