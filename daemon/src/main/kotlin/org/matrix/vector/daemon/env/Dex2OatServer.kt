@@ -297,37 +297,39 @@ object Dex2OatServer {
                     Log.d(TAG, "Sent fd of ${dex2oatArray[id]}")
                   }
                   2 -> {
-                    val processNameLen = readInt(input)
-                    if (processNameLen < 0 || processNameLen > 1024) {
-                      Log.w(TAG, "Dex2oat wrapper daemon received invalid process name length: $processNameLen")
-                      return@use
-                    }
-                    Log.d(TAG, "Received process name length: $processNameLen")
-
-                    val processNameBytes = ByteArray(processNameLen)
-                    val bytesRead = input.read(processNameBytes)
-                    if (bytesRead != processNameLen) {
+                    val classpathDirLen = readInt(input)
+                    if (classpathDirLen < 0 || classpathDirLen > 1024) {
                       Log.w(
                           TAG,
-                          "Dex2oat wrapper daemon received incomplete process name. Expected: $processNameLen, Read: $bytesRead")
+                          "Dex2oat wrapper daemon received invalid classpath dir length: $classpathDirLen")
                       return@use
                     }
+                    Log.d(TAG, "Received classpath dir length: $classpathDirLen")
 
-                    val processName = String(processNameBytes)
-                    if (processName.isEmpty() && processNameLen > 0) {
+                    val classpathDirBytes = ByteArray(classpathDirLen)
+                    val bytesRead = input.read(classpathDirBytes)
+                    if (bytesRead != classpathDirLen) {
                       Log.w(
                           TAG,
-                          "Dex2oat wrapper daemon received empty process name despite reported length: $processNameLen")
+                          "Dex2oat wrapper daemon received incomplete classpath dir. Expected: $classpathDirLen, Read: $bytesRead")
                       return@use
                     }
 
-                    Log.d(TAG, "Received process name: $processName")
+                    val classpathDirArg = String(classpathDirBytes)
+                    if (classpathDirArg.isEmpty() && classpathDirLen > 0) {
+                      Log.w(
+                          TAG,
+                          "Dex2oat wrapper daemon received empty classpath dir despite reported length: $classpathDirLen")
+                      return@use
+                    }
 
-                    val isDenied = DenylistManager.isInDenylist(processName)
+                    Log.d(TAG, "Received classpath dir: $classpathDirArg")
+
+                    val isDenied = DenylistManager.isInDenylistFromClasspathDir(classpathDirArg)
                     writeInt(output, if (isDenied) 1 else 0)
                     Log.d(
                         TAG,
-                        "Process $processName is ${if (isDenied) "denied" else "allowed"} for injected dex2oat")
+                        "Process is ${if (isDenied) "denied" else "allowed"} for injected dex2oat")
                   }
                   else -> {
                     Log.w(TAG, "Dex2oat wrapper daemon received unknown operation: $op")

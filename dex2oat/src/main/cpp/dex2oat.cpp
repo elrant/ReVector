@@ -173,29 +173,13 @@ int main(int argc, char **argv) {
     std::snprintf(stock_fd_path, sizeof(stock_fd_path), "/proc/self/fd/%d", stock_fd);
     LOGI("stock dex2oat fd: %d (%s)", stock_fd, stock_fd_path);
 
+    const char *prefix = "--classpath-dir=";
+    size_t prefix_len = strlen(prefix);
     for (int i = 0; i < argc; i++) {
-        if (std::strncmp(argv[i], "--classpath-dir=", strlen("--classpath-dir=")) != 0) continue;
+        if (std::strncmp(argv[i], prefix, prefix_len) != 0) continue;
 
-        const char *app_dir = nullptr;
-        size_t app_name_len = 0;
-
-        if (std::strncmp(argv[i] + strlen("--classpath-dir="), "/data/app/", strlen("/data/app/")) == 0) {
-            app_dir = argv[i] + strlen("--classpath-dir=/data/app/~~XXXXXXXXXXXXXXXXXXXXXX==/");
-            const char *dash = std::strchr(app_dir, '-');
-            if (!dash) break;
-            app_name_len = static_cast<size_t>(dash - app_dir);
-        } else if (std::strncmp(argv[i] + strlen("--classpath-dir="), "/apex/", strlen("/apex/")) == 0) {
-            app_dir = argv[i] + strlen("--classpath-dir=/apex/");
-            const char *slash = std::strchr(app_dir, '/');
-            if (!slash) break;
-            app_name_len = static_cast<size_t>(slash - app_dir);
-        } else {
-            LOGE("Unknown classpath dir: %s", argv[i]);
-            close(stock_fd);
-            return 1;
-        }
-
-        LOGD("Found package id: %.*s", static_cast<int>(app_name_len), app_dir);
+        const char *classpath_dir = argv[i] + prefix_len;
+        size_t dir_len = strlen(classpath_dir);
 
         sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
         if (connect(sock_fd, reinterpret_cast<struct sockaddr *>(&sock), len)) {
@@ -205,13 +189,13 @@ int main(int argc, char **argv) {
         }
 
         write_int(sock_fd, 2); /* INFO: denylist check op */
-        write_string(sock_fd, app_dir, app_name_len);
+        write_string(sock_fd, classpath_dir, dir_len);
 
         int is_in_denylist = read_int(sock_fd);
         close(sock_fd);
 
         if (is_in_denylist) {
-            LOGD("App %.*s is in denylist, exiting", static_cast<int>(app_name_len), app_dir);
+            LOGD("App is in denylist, exiting");
 
             std::vector<const char *> clean_argv;
             clean_argv.push_back(linker_path);
@@ -228,7 +212,7 @@ int main(int argc, char **argv) {
             return 2;
         }
 
-        LOGD("App %.*s is not in denylist, continuing", static_cast<int>(app_name_len), app_dir);
+        LOGD("App is not in denylist, continuing");
         break;
     }
 

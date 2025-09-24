@@ -25,4 +25,6 @@ package org.matrix.vector.daemon.env
 
 object DenylistManager {
   @JvmStatic external fun isInDenylist(processName: String): Boolean
+
+  @JvmStatic external fun isInDenylistFromClasspathDir(classpathDir: String): Boolean
 }
