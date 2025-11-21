@@ -26,11 +26,13 @@
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <stdlib.h>
 #include <unistd.h>
 
 #include <string>
 
+#include "ksu.h"
 #include "logging.h"
 #include "packagename.h"
 
@@ -78,33 +80,92 @@ bool exec_command(char *buf, size_t len, const char *file, const char *argv[]) {
     return true;
 }
 
-#define KERNEL_SU_OPTION (int)0xdeadbeef
-#define KERNELSU_CMD_GET_VERSION 2
-#define KERNELSU_CMD_UID_SHOULD_UMOUNT 13
-
+/*
+ * Root implementation indicator
+ *
+ * -1 - None
+ *  1 - KernelSU
+ *  2 - Magisk
+ *  3 - APatch
+ */
 static int root_impl = -1;
+
+static int ksu_fd = -1;
+
+static bool prepare_ksu_fd() {
+    if (ksu_fd >= 0) goto ksu_fd_return_success;
+
+    LOGD("Prepare KSU fd: Trying to send ksu option");
+
+    syscall(SYS_reboot, KSU_INSTALL_MAGIC1, KSU_INSTALL_MAGIC2, 0, (void*)&ksu_fd);
+
+    LOGD("Prepare KSU fd: %x", ksu_fd);
+
+    return ksu_fd >= 0;
+
+    ksu_fd_return_success:
+    return true;
+}
+
+static void ksu_close_fd() {
+    if (ksu_fd >= 0) {
+        close(ksu_fd);
+        ksu_fd = -1;
+    }
+}
+
 static bool ksu_get_existence() {
     int version = 0;
     int reply_ok = 0;
 
+    if (prepare_ksu_fd()) {
+        struct ksu_get_info_cmd g_version {};
+
+        syscall(SYS_ioctl, ksu_fd, KSU_IOCTL_GET_INFO, &g_version);
+
+        if (g_version.version > 0) {
+            LOGD("KernelSU version: %d (IOCTL)", g_version.version);
+
+            root_impl = 1;
+
+            goto ksu_exist_return_success;
+        } else {
+            ksu_close_fd();
+        }
+    }
+
     prctl((signed int)KERNEL_SU_OPTION, KERNELSU_CMD_GET_VERSION, &version, 0, &reply_ok);
 
     if (version != 0) {
-        LOGD("KernelSU version: %d", version);
+        LOGD("KernelSU version: %d (PRCTL)", version);
+
         root_impl = 1;
 
-        return true;
+        goto ksu_exist_return_success;
     }
 
     return false;
+
+    ksu_exist_return_success:
+    return true;
 }
 
 static bool ksu_is_in_denylist(uid_t app_uid) {
     bool umount = false;
-
     int reply_ok = 0;
+
+    if (prepare_ksu_fd()) {
+        struct ksu_uid_should_umount_cmd cmd = { app_uid, 0 };
+
+        syscall(SYS_ioctl, ksu_fd, KSU_IOCTL_UID_SHOULD_UMOUNT, &cmd);
+
+        umount = !!cmd.should_umount;
+        goto ksu_return_umount;
+    }
+
     prctl((signed int)KERNEL_SU_OPTION, KERNELSU_CMD_UID_SHOULD_UMOUNT, app_uid, &umount, &reply_ok);
 
+    ksu_return_umount:
     return umount;
 }
 
@@ -477,4 +538,9 @@ Java_org_matrix_vector_daemon_env_DenylistManager_isInDenylistFromClasspathDir(J
 
     app_in_denylist:
         return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_matrix_vector_daemon_env_DenylistManager_clearFd(JNIEnv *env, jclass) {
+    ksu_close_fd();
 }

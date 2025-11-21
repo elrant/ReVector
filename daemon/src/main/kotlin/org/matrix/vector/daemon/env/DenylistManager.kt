@@ -27,4 +27,6 @@ object DenylistManager {
   @JvmStatic external fun isInDenylist(processName: String): Boolean
 
   @JvmStatic external fun isInDenylistFromClasspathDir(classpathDir: String): Boolean
+
+  @JvmStatic external fun clearFd()
 }

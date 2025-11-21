@@ -339,6 +339,7 @@ object Dex2OatServer {
             }
           } finally {
             server.close()
+            DenylistManager.clearFd()
           }
         }
         .onFailure {
