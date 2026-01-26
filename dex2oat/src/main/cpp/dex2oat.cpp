@@ -257,7 +257,7 @@ int main(int argc, char **argv) {
     LOGD("sock: %s stock_fd: %d", sock.sun_path + 1, stock_fd);
 
     // Prepare arguments for execve
-    // Logic: [linker] [/proc/self/fd/stock_fd] [original_args...] [--inline-max-code-units=0]
+    // Logic: [linker] [/proc/self/fd/stock_fd] [original_args...]
     std::vector<const char *> exec_argv;
 
     exec_argv.push_back(linker_path);
@@ -267,10 +267,6 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         exec_argv.push_back(argv[i]);
     }
-
-    // Append hooking flags to disable inline, which is our purpose of this wrapper, since we cannot
-    // hook inlined target methods.
-    exec_argv.push_back("--inline-max-code-units=0");
     exec_argv.push_back(nullptr);
 
     // Setup Environment variables
@@ -281,12 +277,6 @@ int main(int argc, char **argv) {
     std::string preload_val = "LD_PRELOAD=/proc/self/fd/" + std::to_string(hooker_fd);
     LOGD("Inject oat hook via %s", preload_val.data());
     setenv("LD_PRELOAD", ("/proc/self/fd/" + std::to_string(hooker_fd)).c_str(), 1);
-
-    // Pass original argv[0] as DEX2OAT_CMD
-    if (argv[0]) {
-        setenv("DEX2OAT_CMD", argv[0], 1);
-        LOGD("DEX2OAT_CMD set to %s", argv[0]);
-    }
 
     LOGI("Executing via linker: %s executing %s", linker_path, stock_fd_path);
 
