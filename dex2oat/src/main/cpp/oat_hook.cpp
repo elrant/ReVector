@@ -1,15 +1,24 @@
 #include <dlfcn.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include <cstdint>
+#include <lsplt.hpp>
+#include <string>
 
 #include "logging.h"
+
+namespace {
+void (*old_CompilerOptions)(void *) = nullptr;
+}  // namespace
 
 extern "C" void _ZN3art15CompilerOptionsC1Ev(void *self) {
     unsetenv("LD_PRELOAD");
 
-    auto CompilerOptions = reinterpret_cast<void (*)(void *)>(
-        dlsym(RTLD_NEXT, "_ZN3art15CompilerOptionsC1Ev"));
+    auto CompilerOptions = old_CompilerOptions
+                               ? old_CompilerOptions
+                               : reinterpret_cast<void (*)(void *)>(
+                                     dlsym(RTLD_NEXT, "_ZN3art15CompilerOptionsC1Ev"));
     if (!CompilerOptions) {
         LOGE("Failed to find original CompilerOptions constructor: %s", dlerror());
         return;
@@ -35,4 +44,38 @@ extern "C" void _ZN3art15CompilerOptionsC1Ev(void *self) {
     }
 
     LOGE("Failed to find member with value -1 in CompilerOptions");
+}
+
+__attribute__((constructor)) static void oat_hook_init() {
+    dev_t dev = 0;
+    ino_t inode = 0;
+
+    for (const auto &info : lsplt::MapInfo::Scan()) {
+        if (info.path.find("bin/dex2oat") != std::string::npos) {
+            dev = info.dev;
+            inode = info.inode;
+            LOGD("Found target: %s (dev: %ju, inode: %ju)", info.path.data(),
+                 static_cast<uintmax_t>(dev), static_cast<uintmax_t>(inode));
+            break;
+        }
+    }
+
+    if (!dev || !inode) {
+        LOGE("Failed to find dex2oat memory map");
+        return;
+    }
+
+    if (!lsplt::RegisterHook(dev, inode, "_ZN3art15CompilerOptionsC1Ev",
+                             reinterpret_cast<void *>(_ZN3art15CompilerOptionsC1Ev),
+                             reinterpret_cast<void **>(&old_CompilerOptions))) {
+        LOGE("Failed to register PLT hook: _ZN3art15CompilerOptionsC1Ev");
+        return;
+    }
+
+    if (!lsplt::CommitHook()) {
+        LOGE("Failed to commit hook");
+        return;
+    }
+
+    LOGD("Hook registered successfully");
 }
