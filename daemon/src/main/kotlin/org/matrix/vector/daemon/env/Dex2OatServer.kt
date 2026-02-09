@@ -1,5 +1,7 @@
 package org.matrix.vector.daemon.env
 
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.net.LocalServerSocket
 import android.os.Build
 import android.os.FileObserver
@@ -7,6 +9,7 @@ import android.os.SELinux
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import android.system.StructStat
 import android.util.Log
 import java.io.File
 import java.io.FileDescriptor
@@ -21,6 +24,7 @@ import java.nio.file.Paths
 import kotlinx.coroutines.launch
 import org.matrix.vector.ipc.IManagerService
 import org.matrix.vector.daemon.VectorDaemon
+import org.matrix.vector.daemon.data.FileSystem
 
 private const val TAG = "VectorDex2Oat"
 
@@ -214,6 +218,55 @@ object Dex2OatServer {
     doMountNative(enabled, dex2oatArray[0], dex2oatArray[1], dex2oatArray[2], dex2oatArray[3])
   }
 
+  private fun isInDenylistFromClasspathDirKotlin(classpathDirArg: String): Boolean {
+    val pkg = DenylistManager.getPkgFromClasspathArg(classpathDirArg)
+    if (pkg == null) {
+      Log.w(TAG, "Unknown classpath dir: $classpathDirArg")
+      return false
+    }
+
+    // ignore sandbox packages (match original C behavior)
+    if (pkg == "com.android.sdksandbox" || pkg == "com.google.android.sdksandbox") {
+      return false
+    }
+
+    // Stat app data dir: /data/data/<pkg> or /data/user_de/0/<pkg>
+    val st: StructStat =
+        try {
+          try {
+            Os.stat("/data/data/$pkg")
+          } catch (_: ErrnoException) {
+            Os.stat("/data/user_de/0/$pkg")
+          }
+        } catch (e: ErrnoException) {
+          Log.w(TAG, "Failed to stat /data/data and /data/user_de/0 for: $pkg", e)
+          return false
+        }
+
+    val scopeUserId = st.st_uid / 100000
+
+    return try {
+      SQLiteDatabase.openDatabase(
+              FileSystem.dbPath.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+          .use { db ->
+            db.rawQuery(
+                    "SELECT 1 FROM scope INNER JOIN modules ON scope.mid = modules.mid " +
+                        "WHERE scope.app_pkg_name = ? AND scope.user_id = ? AND modules.enabled = 1 " +
+                        "UNION SELECT 1 FROM modules WHERE module_pkg_name = ? AND enabled = 1 LIMIT 1;",
+                    arrayOf(pkg, scopeUserId.toString(), pkg))
+                .use { cursor ->
+                  // If found -> targeted by module -> NOT in denylist -> return false
+                  // If not found -> NOT targeted -> in denylist -> return true
+                  !cursor.moveToFirst()
+                }
+          }
+    } catch (e: SQLiteException) {
+      Log.e(TAG, "Failed to open/query modules_config.db", e)
+      // Conservative: on DB error treat as in denylist (do not inject)
+      true
+    }
+  }
+
   fun start() {
     if (notMounted()) {
       doMount(true)
@@ -325,7 +378,7 @@ object Dex2OatServer {
 
                     Log.d(TAG, "Received classpath dir: $classpathDirArg")
 
-                    val isDenied = DenylistManager.isInDenylistFromClasspathDir(classpathDirArg)
+                    val isDenied = isInDenylistFromClasspathDirKotlin(classpathDirArg)
                     writeInt(output, if (isDenied) 1 else 0)
                     Log.d(
                         TAG,
@@ -339,7 +392,6 @@ object Dex2OatServer {
             }
           } finally {
             server.close()
-            DenylistManager.clearFd()
           }
         }
         .onFailure {

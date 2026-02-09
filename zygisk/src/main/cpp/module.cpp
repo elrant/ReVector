@@ -5,6 +5,7 @@
 #include <elf/elf_image.h>
 #include <elf/symbol_cache.h>
 #include <jni/jni_bridge.h>
+#include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
 
@@ -15,6 +16,35 @@
 #include "ipc_bridge.h"
 
 namespace vector::native::module {
+
+static ssize_t write_all(int fd, const void *buf, size_t count) {
+    const auto *p = static_cast<const uint8_t *>(buf);
+    size_t written = 0;
+    while (written < count) {
+        ssize_t w = write(fd, p + written, count - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        written += static_cast<size_t>(w);
+    }
+    return static_cast<ssize_t>(written);
+}
+
+static ssize_t read_all(int fd, void *buf, size_t count) {
+    auto *p = static_cast<uint8_t *>(buf);
+    size_t read_bytes = 0;
+    while (read_bytes < count) {
+        ssize_t r = read(fd, p + read_bytes, count - read_bytes);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return static_cast<ssize_t>(read_bytes);  // EOF
+        read_bytes += static_cast<size_t>(r);
+    }
+    return static_cast<ssize_t>(read_bytes);
+}
 
 // --- Process UID Constants ---
 // Values used to identify special Android processes to avoid injection.
@@ -245,38 +275,55 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
         return;
     }
 
-    uint8_t injection_hardening_disabled = 0;
-    if (read(cfd, &injection_hardening_disabled, sizeof(injection_hardening_disabled)) < 0) {
-        LOGE("Failed to read from companion socket: {}", strerror(errno));
+    uint8_t is_targeted = 1;
+
+    const char *name = env_->GetStringUTFChars(args->nice_name, nullptr);
+    if (!name) {
+        LOGE("Failed to get process name");
+        close(cfd);
+        should_ignore_ = true;
+        return;
     }
+
+    uint8_t req_type = 1;
+    auto name_len = static_cast<uint32_t>(strlen(name));
+    auto scope_user_id = static_cast<int32_t>(args->uid / PER_USER_RANGE);
+
+    if (write_all(cfd, &req_type, sizeof(req_type)) < 0 ||
+        write_all(cfd, &name_len, sizeof(name_len)) < 0 ||
+        write_all(cfd, name, name_len) != static_cast<ssize_t>(name_len) ||
+        write_all(cfd, &scope_user_id, sizeof(scope_user_id)) < 0) {
+        LOGE("Failed to write to companion socket: {}", strerror(errno));
+        env_->ReleaseStringUTFChars(args->nice_name, name);
+        close(cfd);
+        should_ignore_ = true;
+        return;
+    }
+
+    // Read single-byte response: is_targeted
+    uint8_t target_byte = 1;
+    ssize_t r = read_all(cfd, &target_byte, sizeof(target_byte));
+    if (r <= 0) {
+        LOGE("Failed to read is_targeted from companion socket: {}", strerror(errno));
+        env_->ReleaseStringUTFChars(args->nice_name, name);
+        close(cfd);
+        should_ignore_ = true;
+        return;
+    }
+
+    is_targeted = target_byte;
+
+    if (!is_targeted && strcmp(name, kHostPackageName) != 0 &&
+        strcmp(name, kManagerPackageName) != 0) {
+        LOGD("Process {} is not targeted by any module, skipping injection", name);
+        env_->ReleaseStringUTFChars(args->nice_name, name);
+        close(cfd);
+        should_ignore_ = true;
+        return;
+    }
+
+    env_->ReleaseStringUTFChars(args->nice_name, name);
     close(cfd);
-
-    if (!injection_hardening_disabled) {
-        uint32_t flags = api_->getFlags();
-        if ((flags & zygisk::PROCESS_ON_DENYLIST) != 0) {
-            const char *name = env_->GetStringUTFChars(args->nice_name, nullptr);
-            if (!name) {
-                LOGE("Failed to get process name");
-                should_ignore_ = true;
-                return;
-            }
-
-            bool isShell = strcmp(name, kHostPackageName) == 0;
-            bool isManager = strcmp(name, kManagerPackageName) == 0;
-            if (isShell || isManager) {
-                LOGD("Process is {} or {}, bypassing denylist check", kHostPackageName,
-                     kManagerPackageName);
-                env_->ReleaseStringUTFChars(args->nice_name, name);
-            } else {
-                LOGE("Process {} is on denylist, cannot specialize", name);
-                env_->ReleaseStringUTFChars(args->nice_name, name);
-                should_ignore_ = true;
-                return;
-            }
-        }
-    } else {
-        LOGD("Injection hardening is disabled");
-    }
 
     // --- Manager App Special Handling ---
     // We identify our manager app by a special UID and
@@ -357,7 +404,7 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
 
 void VectorModule::postAppSpecialize(const zygisk::AppSpecializeArgs *args) {
     if (should_ignore_) {
-        LOGD("Ignoring postAppSpecialize due to injection hardening being enabled");
+        LOGD("Ignoring postAppSpecialize due to earlier skip (process not targeted)");
         SetAllowUnload(true);
         return;
     }
@@ -541,20 +588,135 @@ void VectorModule::SetAllowUnload(bool unload) {
 
 }  // namespace vector::native::module
 
-void vector_companion(int lib_fd) {
-    /* INFO: The only current task we do in companion now is to check if
-               /data/adb/disable_injection_hardening file exists. */
-    uint8_t file_exists = 0;
-    if (access("/data/adb/disable_injection_hardening", F_OK) == 0) {
-        LOGD("Found /data/adb/disable_injection_hardening, disabling injection hardening");
-        file_exists = 1;
+/* TODO: Perhaps keep libsqlite loaded? */
+static bool is_targeted_by_any_module(const char *package_name, int user_id) {
+    void *lib = dlopen("libsqlite.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libsqlite3.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        LOGE("Failed to dlopen sqlite: {}", dlerror());
+        return false;
     }
 
-    if (write(lib_fd, &file_exists, sizeof(file_exists)) < 0) {
+    typedef struct sqlite3 sqlite3;
+    typedef struct sqlite3_stmt sqlite3_stmt;
+
+    auto sqlite3_open = reinterpret_cast<int (*)(const char *, sqlite3 **)>(
+        dlsym(lib, "sqlite3_open"));
+    auto sqlite3_prepare_v2 =
+        reinterpret_cast<int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **)>(
+            dlsym(lib, "sqlite3_prepare_v2"));
+    auto sqlite3_bind_text =
+        reinterpret_cast<int (*)(sqlite3_stmt *, int, const char *, int, void (*)(void *))>(
+            dlsym(lib, "sqlite3_bind_text"));
+    auto sqlite3_bind_int =
+        reinterpret_cast<int (*)(sqlite3_stmt *, int, int)>(dlsym(lib, "sqlite3_bind_int"));
+    auto sqlite3_step = reinterpret_cast<int (*)(sqlite3_stmt *)>(dlsym(lib, "sqlite3_step"));
+    auto sqlite3_finalize =
+        reinterpret_cast<int (*)(sqlite3_stmt *)>(dlsym(lib, "sqlite3_finalize"));
+    auto sqlite3_close = reinterpret_cast<int (*)(sqlite3 *)>(dlsym(lib, "sqlite3_close"));
+
+    if (!sqlite3_open || !sqlite3_prepare_v2 || !sqlite3_bind_text || !sqlite3_bind_int ||
+        !sqlite3_step || !sqlite3_finalize || !sqlite3_close) {
+        LOGE("Missing sqlite symbols");
+        dlclose(lib);
+        return false;
+    }
+
+    sqlite3 *db = nullptr;
+    const char *db_path = "/data/adb/lspd/config/modules_config.db";
+    if (sqlite3_open(db_path, &db) != 0 || db == nullptr) {
+        LOGE("Failed to open sqlite db: {}", db_path);
+        if (db) sqlite3_close(db);
+        dlclose(lib);
+        return false;
+    }
+
+    const char *sql =
+        "SELECT 1 FROM scope INNER JOIN modules ON scope.mid = modules.mid "
+        "WHERE scope.app_pkg_name = ? AND scope.user_id = ? AND modules.enabled = 1 "
+        "UNION SELECT 1 FROM modules WHERE module_pkg_name = ? AND enabled = 1 LIMIT 1;";
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != 0) {
+        LOGE("Failed to prepare sqlite statement");
+        sqlite3_close(db);
+        dlclose(lib);
+        return false;
+    }
+
+    if (sqlite3_bind_text(stmt, 1, package_name, static_cast<int>(strlen(package_name)), nullptr) !=
+            0 ||
+        sqlite3_bind_int(stmt, 2, user_id) != 0 ||
+        sqlite3_bind_text(stmt, 3, package_name, static_cast<int>(strlen(package_name)), nullptr) !=
+            0) {
+        LOGE("Failed to bind sqlite parameters");
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        dlclose(lib);
+        return false;
+    }
+
+    bool targeted = (sqlite3_step(stmt) == 100);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    dlclose(lib);
+    return targeted;
+}
+
+void vector_companion(int lib_fd) {
+#define CLEAN_EXIT()  \
+    close(lib_fd);    \
+    return
+
+    uint8_t req_type = 0;
+    if (vector::native::module::read_all(lib_fd, &req_type, sizeof(req_type)) != sizeof(req_type)) {
+        LOGE("Failed to read request type from companion socket: {}", strerror(errno));
+        CLEAN_EXIT();
+    }
+
+    if (req_type != 1) {
+        LOGE("Unsupported request type: {}", req_type);
+        CLEAN_EXIT();
+    }
+
+    uint32_t name_len = 0;
+    if (vector::native::module::read_all(lib_fd, &name_len, sizeof(name_len)) != sizeof(name_len)) {
+        LOGE("Failed to read name length from companion socket: {}", strerror(errno));
+        CLEAN_EXIT();
+    }
+
+    if (name_len > 4096) {
+        LOGE("Invalid name length: {}", name_len);
+        CLEAN_EXIT();
+    }
+
+    std::string name;
+    name.resize(name_len);
+    if (vector::native::module::read_all(lib_fd, name.data(), name_len) !=
+        static_cast<ssize_t>(name_len)) {
+        LOGE("Failed to read name from companion socket: {}", strerror(errno));
+        CLEAN_EXIT();
+    }
+
+    LOGD("Received request for package '{}'", name.c_str());
+
+    int32_t user_id = 0;
+    if (vector::native::module::read_all(lib_fd, &user_id, sizeof(user_id)) != sizeof(user_id)) {
+        LOGE("Failed to read user id from companion socket: {}", strerror(errno));
+        CLEAN_EXIT();
+    }
+
+    LOGD("Checking if package '{}' (user_id={}) is targeted by any module", name.c_str(), user_id);
+
+    bool targeted = is_targeted_by_any_module(name.c_str(), user_id);
+    uint8_t targeted_b = targeted ? 1 : 0;
+    LOGD("Package '{}' (user_id={}) is {}targeted by any module", name.c_str(), user_id,
+         targeted ? "" : "not ");
+    if (vector::native::module::write_all(lib_fd, &targeted_b, sizeof(targeted_b)) < 0) {
         LOGE("Failed to write to companion socket: {}", strerror(errno));
     }
 
-    close(lib_fd);
+    CLEAN_EXIT();
+#undef CLEAN_EXIT
 }
 
 // =========================================================================================
