@@ -6,7 +6,12 @@
 #include <elf/symbol_cache.h>
 #include <jni/jni_bridge.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -44,6 +49,70 @@ static ssize_t read_all(int fd, void *buf, size_t count) {
         read_bytes += static_cast<size_t>(r);
     }
     return static_cast<ssize_t>(read_bytes);
+}
+
+constexpr const char *kDex2OatMountPaths[] = {
+    "/apex/com.android.art/bin/dex2oat32",
+    "/apex/com.android.art/bin/dex2oatd32",
+    "/apex/com.android.art/bin/dex2oat64",
+    "/apex/com.android.art/bin/dex2oatd64",
+    "/apex/com.android.runtime/bin/dex2oat",
+    "/apex/com.android.runtime/bin/dex2oatd",
+    "/apex/com.android.runtime/bin/dex2oat64",
+    "/apex/com.android.runtime/bin/dex2oatd64",
+};
+
+static bool unmount_dex2oat_in_current_ns(bool *perm_denied) {
+    bool any_unmounted = false;
+    if (perm_denied) *perm_denied = false;
+
+    for (const char *path : kDex2OatMountPaths) {
+        if (umount2(path, MNT_DETACH) == 0) {
+            any_unmounted = true;
+        } else if (errno == EACCES || errno == EPERM) {
+            if (perm_denied) *perm_denied = true;
+        }
+    }
+    return any_unmounted;
+}
+
+static void hide_dex2oat_mounts(zygisk::Api *api) {
+    bool unshared = false;
+    struct stat self_ns {}, init_ns {};
+    if (stat("/proc/self/ns/mnt", &self_ns) == 0 && stat("/proc/1/ns/mnt", &init_ns) == 0 &&
+        (self_ns.st_dev != init_ns.st_dev || self_ns.st_ino != init_ns.st_ino)) {
+        unshared = true;
+    } else if (unshare(CLONE_NEWNS) == 0) {
+        if (mount(nullptr, "/", nullptr, MS_SLAVE | MS_REC, nullptr) == 0) {
+            unshared = true;
+        } else {
+            LOGE("Failed to mark mount namespace as slave: {}", strerror(errno));
+        }
+    } else {
+        LOGE("Failed to unshare mount namespace: {}", strerror(errno));
+    }
+
+    if (!unshared) return;
+
+    bool perm_denied = false;
+    unmount_dex2oat_in_current_ns(&perm_denied);
+    if (!perm_denied) return;
+
+    // Fallback to root companion if SELinux prevents zygote from calling umount2 directly.
+    int ufd = api->connectCompanion();
+    if (ufd < 0) {
+        LOGE("Failed to connect to companion for dex2oat umount: {}", strerror(errno));
+        return;
+    }
+
+    uint8_t req_type = 2;
+    auto pid = static_cast<int32_t>(getpid());
+    if (write_all(ufd, &req_type, sizeof(req_type)) == sizeof(req_type) &&
+        write_all(ufd, &pid, sizeof(pid)) == sizeof(pid)) {
+        uint8_t ack = 0;
+        (void)read_all(ufd, &ack, sizeof(ack));
+    }
+    close(ufd);
 }
 
 // --- Process UID Constants ---
@@ -318,6 +387,7 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
         LOGD("Process {} is not targeted by any module, skipping injection", name);
         env_->ReleaseStringUTFChars(args->nice_name, name);
         close(cfd);
+        hide_dex2oat_mounts(api_);
         should_ignore_ = true;
         return;
     }
@@ -670,6 +740,46 @@ void vector_companion(int lib_fd) {
     uint8_t req_type = 0;
     if (vector::native::module::read_all(lib_fd, &req_type, sizeof(req_type)) != sizeof(req_type)) {
         LOGE("Failed to read request type from companion socket: {}", strerror(errno));
+        CLEAN_EXIT();
+    }
+
+    if (req_type == 2) {
+        int32_t target_pid = 0;
+        if (vector::native::module::read_all(lib_fd, &target_pid, sizeof(target_pid)) !=
+                sizeof(target_pid) ||
+            target_pid <= 1) {
+            LOGE("Failed to read valid target pid for dex2oat umount");
+            CLEAN_EXIT();
+        }
+
+        pid_t child = fork();
+        if (child == 0) {
+            std::string target_ns_path = "/proc/" + std::to_string(target_pid) + "/ns/mnt";
+            int target_ns = open(target_ns_path.c_str(), O_RDONLY | O_CLOEXEC);
+            int init_ns = open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC);
+            if (target_ns >= 0 && init_ns >= 0) {
+                struct stat target_st {}, init_st {};
+                if (fstat(target_ns, &target_st) == 0 && fstat(init_ns, &init_st) == 0 &&
+                    (target_st.st_dev != init_st.st_dev || target_st.st_ino != init_st.st_ino)) {
+                    if (setns(target_ns, CLONE_NEWNS) == 0) {
+                        vector::native::module::unmount_dex2oat_in_current_ns(nullptr);
+                    } else {
+                        LOGE("setns failed for pid {}: {}", target_pid, strerror(errno));
+                    }
+                }
+            }
+            if (target_ns >= 0) close(target_ns);
+            if (init_ns >= 0) close(init_ns);
+            _exit(0);
+        } else if (child > 0) {
+            int status = 0;
+            waitpid(child, &status, 0);
+        } else {
+            LOGE("fork failed for dex2oat umount: {}", strerror(errno));
+        }
+
+        uint8_t ack = 1;
+        (void)vector::native::module::write_all(lib_fd, &ack, sizeof(ack));
         CLEAN_EXIT();
     }
 
