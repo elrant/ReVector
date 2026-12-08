@@ -118,7 +118,8 @@ if [ "$API" -ge 29 ]; then
     fi
 
     ui_print "- Patching binaries for anti-detection"
-    DEV_PATH=$(tr -dc 'a-z0-9' </dev/urandom | head -c 32)
+    DEV_PATH=$(tr -d '-\n' </proc/sys/kernel/random/uuid 2>/dev/null)
+    [ "${#DEV_PATH}" -eq 32 ] || DEV_PATH=$(tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 32)
     # Patch only if the file successfully exists
     [ -f "$MODPATH/daemon.apk" ] && sed -i "s/5291374ceda0aef7c5d86cd2a4f6a3ac/$DEV_PATH/g" "$MODPATH/daemon.apk"
     [ -f "$MODPATH/bin/dex2oat32" ] && sed -i "s/5291374ceda0aef7c5d86cd2a4f6a3ac/$DEV_PATH/" "$MODPATH/bin/dex2oat32"
