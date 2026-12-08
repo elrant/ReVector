@@ -175,7 +175,7 @@ fun TroubleshootScreen(
                     title = stringResource(R.string.report_step_zygisk),
                     body = stringResource(R.string.report_step_zygisk_body),
                     titleAction = {
-                        OutlinedButton(onClick = { onOpenUrl(NEO_ZYGISK) }) { Text("NeoZygisk") }
+                        OutlinedButton(onClick = { onOpenUrl(RE_ZYGISK) }) { Text("ReZygisk") }
                     },
                 )
             }
@@ -341,6 +341,6 @@ private fun exportWithRoot(): Result<String> = runCatching {
 /** Root said no, or there is none. Carries whatever `su` had to say, which is often nothing. */
 private class RootRefused(output: String) : Exception(output)
 
-private const val NEO_ZYGISK = "https://github.com/JingMatrix/NeoZygisk"
+private const val RE_ZYGISK = "https://github.com/PerformanC/ReZygisk"
 private const val GUIDE_ISSUE = 123
 private const val GUIDE_ISSUE_URL = "https://github.com/JingMatrix/Vector/issues/$GUIDE_ISSUE"
