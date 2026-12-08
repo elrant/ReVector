@@ -48,7 +48,7 @@ abstract class GitLatestTagValueSource : ValueSource<String, ValueSourceParamete
     override fun obtain(): String {
         val output = ByteArrayOutputStream()
         val result = execOperations.exec {
-            commandLine("git", "tag", "--list", "--sort=-v:refname")
+            commandLine("git", "tag", "--list", "v*", "--sort=-v:refname")
             standardOutput = output
             isIgnoreExitValue = true
         }
