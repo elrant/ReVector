@@ -338,6 +338,10 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
     is_manager_app_ = false;
     should_ignore_ = false;
 
+    // Apps never execute dex2oat directly (only installd/artd in PID 1's mount namespace do),
+    // so hide dex2oat bind mounts from every app process, including targeted ones.
+    hide_dex2oat_mounts(api_);
+
     int cfd = api_->connectCompanion();
     if (cfd < 0) {
         LOGE("Failed to connect to companion: {}", strerror(errno));
@@ -354,13 +358,31 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
         return;
     }
 
+    // Resolve the package name from app_data_dir (e.g. /data/user/0/<pkg>) so multi-process
+    // apps (pkg:service or custom android:process) still match scope.app_pkg_name.
+    std::string pkg_name;
+    if (args->app_data_dir) {
+        const char *data_dir = env_->GetStringUTFChars(args->app_data_dir, nullptr);
+        if (data_dir) {
+            const char *slash = strrchr(data_dir, '/');
+            if (slash && slash[1] != '\0') {
+                pkg_name.assign(slash + 1);
+            }
+            env_->ReleaseStringUTFChars(args->app_data_dir, data_dir);
+        }
+    }
+    if (pkg_name.empty()) {
+        const char *colon = strchr(name, ':');
+        pkg_name.assign(name, colon ? static_cast<size_t>(colon - name) : strlen(name));
+    }
+
     uint8_t req_type = 1;
-    auto name_len = static_cast<uint32_t>(strlen(name));
+    auto name_len = static_cast<uint32_t>(pkg_name.size());
     auto scope_user_id = static_cast<int32_t>(args->uid / PER_USER_RANGE);
 
     if (write_all(cfd, &req_type, sizeof(req_type)) < 0 ||
         write_all(cfd, &name_len, sizeof(name_len)) < 0 ||
-        write_all(cfd, name, name_len) != static_cast<ssize_t>(name_len) ||
+        write_all(cfd, pkg_name.data(), name_len) != static_cast<ssize_t>(name_len) ||
         write_all(cfd, &scope_user_id, sizeof(scope_user_id)) < 0) {
         LOGE("Failed to write to companion socket: {}", strerror(errno));
         env_->ReleaseStringUTFChars(args->nice_name, name);
@@ -383,11 +405,12 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
     is_targeted = target_byte;
 
     if (!is_targeted && strcmp(name, kHostPackageName) != 0 &&
-        strcmp(name, kManagerPackageName) != 0) {
-        LOGD("Process {} is not targeted by any module, skipping injection", name);
+        strcmp(name, kManagerPackageName) != 0 && pkg_name != kHostPackageName &&
+        pkg_name != kManagerPackageName) {
+        LOGD("Process {} (pkg {}) is not targeted by any module, skipping injection", name,
+             pkg_name.c_str());
         env_->ReleaseStringUTFChars(args->nice_name, name);
         close(cfd);
-        hide_dex2oat_mounts(api_);
         should_ignore_ = true;
         return;
     }
