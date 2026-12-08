@@ -15,7 +15,7 @@ jobs:
     # so the very same code does not also go out as a canary prerelease: a release must reach users
     # once, as the stable release, never also as a canary. The tag build is a separate push event
     # (ref refs/tags/v*, not refs/heads/master) and is unaffected, so the release still ships.
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'Release Vector')) }}
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'Release ReVector')) }}
     runs-on: ubuntu-latest
     # Needed to publish the canary prerelease below. Everything else here only reads.
     permissions:
