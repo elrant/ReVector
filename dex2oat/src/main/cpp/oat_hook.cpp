@@ -9,23 +9,42 @@
 #include "logging.h"
 
 namespace {
-void (*old_CompilerOptions)(void *) = nullptr;
+#if defined(__arm__)
+using CompilerOptionsCtor = void *(*)(void *);
+#else
+using CompilerOptionsCtor = void (*)(void *);
+#endif
+
+CompilerOptionsCtor old_CompilerOptions = nullptr;
 }  // namespace
 
+#if defined(__arm__)
+extern "C" void *_ZN3art15CompilerOptionsC1Ev(void *self) {
+#else
 extern "C" void _ZN3art15CompilerOptionsC1Ev(void *self) {
+#endif
     unsetenv("LD_PRELOAD");
 
-    auto CompilerOptions = old_CompilerOptions
-                               ? old_CompilerOptions
-                               : reinterpret_cast<void (*)(void *)>(
-                                     dlsym(RTLD_NEXT, "_ZN3art15CompilerOptionsC1Ev"));
+    auto CompilerOptions =
+        old_CompilerOptions
+            ? old_CompilerOptions
+            : reinterpret_cast<CompilerOptionsCtor>(
+                  dlsym(RTLD_NEXT, "_ZN3art15CompilerOptionsC1Ev"));
     if (!CompilerOptions) {
         LOGE("Failed to find original CompilerOptions constructor: %s", dlerror());
+#if defined(__arm__)
+        return self;
+#else
         return;
+#endif
     }
 
-    /* INFO: It updates the self structure, doesn't return anything */
+    /* INFO: It updates the self structure */
+#if defined(__arm__)
+    void *ret = CompilerOptions(self);
+#else
     CompilerOptions(self);
+#endif
 
     /* INFO: Try to find the inline_max_code_units_ member via heuristics and set it to 0. It
                set to -1 by default, which means no limit. Setting it to 0 effectively disables
@@ -40,10 +59,17 @@ extern "C" void _ZN3art15CompilerOptionsC1Ev(void *self) {
         if (*slot != reinterpret_cast<void *>(-1)) continue;
 
         *slot = nullptr;
+#if defined(__arm__)
+        return ret;
+#else
         return;
+#endif
     }
 
     LOGE("Failed to find member with value -1 in CompilerOptions");
+#if defined(__arm__)
+    return ret;
+#endif
 }
 
 __attribute__((constructor)) static void oat_hook_init() {
