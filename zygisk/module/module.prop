@@ -1,7 +1,7 @@
 id=zygisk_vector
-name=Vector
+name=ReVector
 version=${versionName} (${versionCode}-${versionHash})
 versionCode=${versionCode}
-author=JingMatrix
-description=A modern, Xposed-compatible framework for Android application hooking. (Android 8.1 ~ 17)
-updateJson=https://raw.githubusercontent.com/JingMatrix/Vector/master/zygisk/update.json
+author=JingMatrix, Mimi Kagari (kagarimimi2026)
+description=Hardened fork of Vector, a modern Xposed-compatible framework for Android application hooking. (Android 10 ~ 17)
+updateJson=https://raw.githubusercontent.com/elrant/ReVector/master/zygisk/update.json
