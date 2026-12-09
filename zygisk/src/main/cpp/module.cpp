@@ -338,9 +338,24 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
     is_manager_app_ = false;
     should_ignore_ = false;
 
+    // Skip non-app / WebView helper processes before touching mount namespaces,
+    // the companion socket, or nice_name (which may be null for isolated/relro processes).
+    const uid_t app_id = args->uid % PER_USER_RANGE;
+    if (!args->app_data_dir || !args->nice_name ||
+        (args->is_child_zygote && *args->is_child_zygote) ||
+        (app_id >= FIRST_ISOLATED_UID && app_id <= LAST_ISOLATED_UID) ||
+        (app_id >= FIRST_APP_ZYGOTE_ISOLATED_UID && app_id <= LAST_APP_ZYGOTE_ISOLATED_UID) ||
+        app_id == SHARED_RELRO_UID) {
+        should_ignore_ = true;
+        return;
+    }
+
     // Apps never execute dex2oat directly (only installd/artd in PID 1's mount namespace do),
-    // so hide dex2oat bind mounts from every app process, including targeted ones.
-    hide_dex2oat_mounts(api_);
+    // so hide dex2oat bind mounts from regular user apps (AID_APP_START..AID_APP_END),
+    // leaving system/webview/isolated mount namespaces untouched.
+    if (app_id >= 10000 && app_id <= 19999) {
+        hide_dex2oat_mounts(api_);
+    }
 
     int cfd = api_->connectCompanion();
     if (cfd < 0) {
@@ -464,33 +479,8 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
 
     IPCBridge::GetInstance().Initialize(env_);
 
-    // --- Injection Decision Logic ---
-    // Determine if the current process is a valid target for injection.
-    lsplant::JUTFString nice_name_str(env_, args->nice_name);
-
-    // An app without a data directory cannot be a target.
-    if (!args->app_data_dir) {
-        LOGD("Skipping injection for '{}': no app_data_dir.", nice_name_str.get());
-        return;
-    }
-
-    // Child Zygotes are specialized zygotes for apps like WebView and are not targets.
-    if (args->is_child_zygote && *args->is_child_zygote) {
-        LOGD("Skipping injection for '{}': is a child zygote.", nice_name_str.get());
-        return;
-    }
-
-    // Skip isolated processes, which are heavily sandboxed.
-    const uid_t app_id = args->uid % PER_USER_RANGE;
-    if ((app_id >= FIRST_ISOLATED_UID && app_id <= LAST_ISOLATED_UID) ||
-        (app_id >= FIRST_APP_ZYGOTE_ISOLATED_UID && app_id <= LAST_APP_ZYGOTE_ISOLATED_UID) ||
-        app_id == SHARED_RELRO_UID) {
-        LOGV("Skipping injection for '{}': is an isolated process (UID: {}).", nice_name_str.get(),
-             app_id);
-        return;
-    }
-
     // If we passed all checks, mark this process for injection.
+    lsplant::JUTFString nice_name_str(env_, args->nice_name);
     should_inject_ = true;
     LOGV("Process '{}' (UID: {}) is marked for injection.", nice_name_str.get(), args->uid);
 }
