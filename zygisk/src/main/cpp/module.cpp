@@ -16,6 +16,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 #include <zygisk.hpp>
 
 #include "ipc_bridge.h"
@@ -671,77 +672,125 @@ void VectorModule::SetAllowUnload(bool unload) {
 
 }  // namespace vector::native::module
 
-/* TODO: Perhaps keep libsqlite loaded? */
-static bool is_targeted_by_any_module(const char *package_name, int user_id) {
-    void *lib = dlopen("libsqlite.so", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) lib = dlopen("libsqlite3.so", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) {
-        LOGE("Failed to dlopen sqlite: {}", dlerror());
-        return false;
-    }
+namespace {
 
+struct SqliteApi {
     typedef struct sqlite3 sqlite3;
     typedef struct sqlite3_stmt sqlite3_stmt;
 
-    auto sqlite3_open = reinterpret_cast<int (*)(const char *, sqlite3 **)>(
-        dlsym(lib, "sqlite3_open"));
-    auto sqlite3_prepare_v2 =
-        reinterpret_cast<int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **)>(
-            dlsym(lib, "sqlite3_prepare_v2"));
-    auto sqlite3_bind_text =
-        reinterpret_cast<int (*)(sqlite3_stmt *, int, const char *, int, void (*)(void *))>(
-            dlsym(lib, "sqlite3_bind_text"));
-    auto sqlite3_bind_int =
-        reinterpret_cast<int (*)(sqlite3_stmt *, int, int)>(dlsym(lib, "sqlite3_bind_int"));
-    auto sqlite3_step = reinterpret_cast<int (*)(sqlite3_stmt *)>(dlsym(lib, "sqlite3_step"));
-    auto sqlite3_finalize =
-        reinterpret_cast<int (*)(sqlite3_stmt *)>(dlsym(lib, "sqlite3_finalize"));
-    auto sqlite3_close = reinterpret_cast<int (*)(sqlite3 *)>(dlsym(lib, "sqlite3_close"));
+    void *lib = nullptr;
+    int (*open)(const char *, sqlite3 **) = nullptr;
+    int (*open_v2)(const char *, sqlite3 **, int, const char *) = nullptr;
+    int (*busy_timeout)(sqlite3 *, int) = nullptr;
+    int (*prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **) = nullptr;
+    int (*bind_text)(sqlite3_stmt *, int, const char *, int, void (*)(void *)) = nullptr;
+    int (*bind_int)(sqlite3_stmt *, int, int) = nullptr;
+    int (*step)(sqlite3_stmt *) = nullptr;
+    int (*finalize)(sqlite3_stmt *) = nullptr;
+    int (*close)(sqlite3 *) = nullptr;
 
-    if (!sqlite3_open || !sqlite3_prepare_v2 || !sqlite3_bind_text || !sqlite3_bind_int ||
-        !sqlite3_step || !sqlite3_finalize || !sqlite3_close) {
-        LOGE("Missing sqlite symbols");
-        dlclose(lib);
+    bool valid() const {
+        return lib && (open_v2 || open) && prepare_v2 && bind_text && bind_int && step &&
+               finalize && close;
+    }
+};
+
+// Keep libsqlite loaded for the lifetime of the companion process. Calling dlclose() on
+// libsqlite.so from a short-lived companion worker thread unmaps it (and its dependencies)
+// while thread-local pthread_key destructors still point into the unmapped text, causing
+// SIGSEGV in pthread_key_clean_all() on thread exit.
+const SqliteApi &get_sqlite_api() {
+    static SqliteApi api;
+    static std::once_flag init_flag;
+    std::call_once(init_flag, []() {
+        int flags = RTLD_NOW | RTLD_LOCAL;
+#ifdef RTLD_NODELETE
+        flags |= RTLD_NODELETE;
+#endif
+        api.lib = dlopen("libsqlite.so", flags);
+        if (!api.lib) api.lib = dlopen("libsqlite3.so", flags);
+        if (!api.lib) {
+            LOGE("Failed to dlopen sqlite: {}", dlerror());
+            return;
+        }
+
+        api.open = reinterpret_cast<decltype(api.open)>(dlsym(api.lib, "sqlite3_open"));
+        api.open_v2 = reinterpret_cast<decltype(api.open_v2)>(dlsym(api.lib, "sqlite3_open_v2"));
+        api.busy_timeout =
+            reinterpret_cast<decltype(api.busy_timeout)>(dlsym(api.lib, "sqlite3_busy_timeout"));
+        api.prepare_v2 =
+            reinterpret_cast<decltype(api.prepare_v2)>(dlsym(api.lib, "sqlite3_prepare_v2"));
+        api.bind_text =
+            reinterpret_cast<decltype(api.bind_text)>(dlsym(api.lib, "sqlite3_bind_text"));
+        api.bind_int = reinterpret_cast<decltype(api.bind_int)>(dlsym(api.lib, "sqlite3_bind_int"));
+        api.step = reinterpret_cast<decltype(api.step)>(dlsym(api.lib, "sqlite3_step"));
+        api.finalize = reinterpret_cast<decltype(api.finalize)>(dlsym(api.lib, "sqlite3_finalize"));
+        api.close = reinterpret_cast<decltype(api.close)>(dlsym(api.lib, "sqlite3_close"));
+
+        if (!api.valid()) {
+            LOGE("Missing sqlite symbols");
+        }
+    });
+    return api;
+}
+
+}  // namespace
+
+static bool is_targeted_by_any_module(const char *package_name, int user_id) {
+    const auto &sql_api = get_sqlite_api();
+    if (!sql_api.valid()) {
         return false;
     }
 
-    sqlite3 *db = nullptr;
+    constexpr int kSqliteOpenReadOnly = 0x00000001;
+    constexpr int kSqliteRow = 100;
+    constexpr int kSqliteDone = 101;
+
+    SqliteApi::sqlite3 *db = nullptr;
     const char *db_path = "/data/adb/lspd/config/modules_config.db";
-    if (sqlite3_open(db_path, &db) != 0 || db == nullptr) {
-        LOGE("Failed to open sqlite db: {}", db_path);
-        if (db) sqlite3_close(db);
-        dlclose(lib);
+    int rc = sql_api.open_v2 ? sql_api.open_v2(db_path, &db, kSqliteOpenReadOnly, nullptr)
+                             : sql_api.open(db_path, &db);
+    if (rc != 0 || db == nullptr) {
+        LOGE("Failed to open sqlite db '{}' (rc={})", db_path, rc);
+        if (db) sql_api.close(db);
         return false;
+    }
+
+    if (sql_api.busy_timeout) {
+        sql_api.busy_timeout(db, 1000);
     }
 
     const char *sql =
         "SELECT 1 FROM scope INNER JOIN modules ON scope.mid = modules.mid "
         "WHERE scope.app_pkg_name = ? AND scope.user_id = ? AND modules.enabled = 1 "
         "UNION SELECT 1 FROM modules WHERE module_pkg_name = ? AND enabled = 1 LIMIT 1;";
-    sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != 0) {
-        LOGE("Failed to prepare sqlite statement");
-        sqlite3_close(db);
-        dlclose(lib);
+    SqliteApi::sqlite3_stmt *stmt = nullptr;
+    rc = sql_api.prepare_v2(db, sql, -1, &stmt, nullptr);
+    if (rc != 0) {
+        LOGE("Failed to prepare sqlite statement (rc={})", rc);
+        sql_api.close(db);
         return false;
     }
 
-    if (sqlite3_bind_text(stmt, 1, package_name, static_cast<int>(strlen(package_name)), nullptr) !=
+    if (sql_api.bind_text(stmt, 1, package_name, static_cast<int>(strlen(package_name)), nullptr) !=
             0 ||
-        sqlite3_bind_int(stmt, 2, user_id) != 0 ||
-        sqlite3_bind_text(stmt, 3, package_name, static_cast<int>(strlen(package_name)), nullptr) !=
+        sql_api.bind_int(stmt, 2, user_id) != 0 ||
+        sql_api.bind_text(stmt, 3, package_name, static_cast<int>(strlen(package_name)), nullptr) !=
             0) {
         LOGE("Failed to bind sqlite parameters");
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
-        dlclose(lib);
+        sql_api.finalize(stmt);
+        sql_api.close(db);
         return false;
     }
 
-    bool targeted = (sqlite3_step(stmt) == 100);
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
-    dlclose(lib);
+    int step_rc = sql_api.step(stmt);
+    if (step_rc != kSqliteRow && step_rc != kSqliteDone) {
+        LOGE("sqlite3_step failed for '{}' (user_id={}) with rc={}", package_name, user_id,
+             step_rc);
+    }
+    bool targeted = (step_rc == kSqliteRow);
+    sql_api.finalize(stmt);
+    sql_api.close(db);
     return targeted;
 }
 
