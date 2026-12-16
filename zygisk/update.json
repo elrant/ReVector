@@ -1,6 +1,6 @@
 {
-	"version": "v1.0.1",
-	"versionCode": 3143,
-	"zipUrl": "https://github.com/elrant/ReVector/releases/download/v1.0.1/ReVector-v1.0.1-3143-Release.zip",
+	"version": "v1.0.2",
+	"versionCode": 3145,
+	"zipUrl": "https://github.com/elrant/ReVector/releases/download/v1.0.2/ReVector-v1.0.2-3145-Release.zip",
 	"changelog": "https://raw.githubusercontent.com/elrant/ReVector/master/zygisk/changelog.md"
 }
